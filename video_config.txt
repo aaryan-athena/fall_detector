@@ -1,0 +1,31 @@
+# Fall Detection Video Recording Configuration
+# Adjust these settings based on your Raspberry Pi performance and storage capacity
+
+[VIDEO_RECORDING]
+# Enable/disable video recording (True/False)
+ENABLE_VIDEO_RECORDING = True
+
+# Buffer settings (seconds before fall detection)
+BUFFER_SECONDS_BEFORE = 5
+
+# Recording settings (seconds after fall detection) 
+RECORDING_SECONDS_AFTER = 5
+
+# Video quality settings
+VIDEO_FPS = 15
+VIDEO_CODEC = mp4v  # Options: mp4v, XVID, MJPG
+VIDEO_QUALITY = medium  # Options: low, medium, high
+
+# Storage settings
+VIDEO_DIRECTORY = fall_videos
+MAX_VIDEO_FILES = 50  # Delete oldest when limit reached
+MAX_STORAGE_MB = 1000  # Maximum storage in MB
+
+# Performance settings for Raspberry Pi
+ENABLE_COMPRESSION = True
+SAVE_THUMBNAILS = True  # Save thumbnail images for quick preview
+
+# Future Firebase Storage settings (not implemented yet)
+UPLOAD_TO_FIREBASE_STORAGE = False
+AUTO_DELETE_AFTER_UPLOAD = False
+FIREBASE_STORAGE_BUCKET = your-project-name.appspot.com
