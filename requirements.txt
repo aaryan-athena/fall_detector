@@ -25,6 +25,9 @@ firebase-admin
 # Audio for alarm
 pygame
 
+# Cloud storage for videos
+cloudinary
+
 # Additional dependencies
 Pillow
 psutil

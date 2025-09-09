@@ -9,6 +9,9 @@ from datetime import datetime
 import os
 import torch
 from collections import deque
+import cloudinary
+import cloudinary.uploader
+import cloudinary.api
 
 # Audio import with fallback options
 try:
@@ -112,9 +115,95 @@ def initialize_firebase():
         print(f"❌ Firebase initialization failed: {e}")
         return False
 
+# Initialize Cloudinary
+def initialize_cloudinary():
+    """Initialize Cloudinary with credentials from config file"""
+    try:
+        # Try to import and use the config file
+        try:
+            from cloudinary_config import get_cloudinary_config, validate_config
+            
+            if not validate_config():
+                return False
+                
+            config = get_cloudinary_config()
+            
+        except ImportError:
+            print("⚠️  cloudinary_config.py not found, using fallback credentials")
+            # Fallback to hardcoded values (user should edit these)
+            config = {
+                "cloud_name": "dwxibng3r",      # ⚠️ REPLACE WITH YOUR CLOUDINARY CLOUD NAME
+                "api_key": "358386664184951",            # ⚠️ REPLACE WITH YOUR CLOUDINARY API KEY  
+                "api_secret": "ccd_RIFx6qf6z_1O6W9G1bNejOU"       # ⚠️ REPLACE WITH YOUR CLOUDINARY API SECRET
+            }
+            
+            # Check if credentials are still placeholder values
+            if any(val.startswith("your_") for val in config.values()):
+                print("❌ Please configure your Cloudinary credentials in cloudinary_config.py")
+                return False
+        
+        # Configure Cloudinary
+        cloudinary.config(**config)
+        
+        # Test the connection
+        result = cloudinary.api.ping()
+        print("✅ Cloudinary initialized successfully")
+        print(f"   Cloud Name: {config['cloud_name']}")
+        return True
+        
+    except Exception as e:
+        print(f"❌ Cloudinary initialization failed: {e}")
+        print("⚠️  Continuing without cloud storage (videos will only be saved locally)")
+        return False
+
+# Upload video to Cloudinary
+def upload_video_to_cloudinary(video_path, fall_timestamp):
+    """Upload fall video to Cloudinary and return the secure URL"""
+    try:
+        print(f"☁️  Uploading video to Cloudinary: {video_path}")
+        
+        # Create a unique public ID for the video
+        timestamp_str = datetime.fromtimestamp(fall_timestamp).strftime("%Y%m%d_%H%M%S")
+        public_id = f"fall_videos/fall_{timestamp_str}"
+        
+        # Upload video with specific parameters
+        upload_result = cloudinary.uploader.upload(
+            video_path,
+            resource_type="video",
+            public_id=public_id,
+            folder="fall_detection",
+            quality="auto",
+            format="mp4",
+            transformation=[
+                {"quality": "auto"},
+                {"fetch_format": "mp4"}
+            ]
+        )
+        
+        video_url = upload_result.get('secure_url')
+        video_duration = upload_result.get('duration', 0)
+        file_size = upload_result.get('bytes', 0)
+        
+        print(f"✅ Video uploaded successfully!")
+        print(f"🔗 Video URL: {video_url}")
+        print(f"📊 Duration: {video_duration}s, Size: {file_size / 1024:.1f} KB")
+        
+        return {
+            'url': video_url,
+            'public_id': upload_result.get('public_id'),
+            'duration': video_duration,
+            'size_bytes': file_size,
+            'format': upload_result.get('format'),
+            'created_at': upload_result.get('created_at')
+        }
+        
+    except Exception as e:
+        print(f"❌ Failed to upload video to Cloudinary: {e}")
+        return None
+
 # Save fall detection to Firebase
-def save_fall_to_firebase(timestamp, location="raspberry_pi_camera"):
-    """Save fall detection data to Firebase Realtime Database"""
+def save_fall_to_firebase(timestamp, location="raspberry_pi_camera", video_data=None):
+    """Save fall detection data to Firebase Realtime Database with optional video data"""
     try:
         ref = db.reference('fall_detections')
         fall_data = {
@@ -122,14 +211,35 @@ def save_fall_to_firebase(timestamp, location="raspberry_pi_camera"):
             'location': location,
             'device_type': 'raspberry_pi',
             'confidence': 'high',
-            'status': 'detected'
+            'status': 'detected',
+            'detection_method': 'pose_analysis',
+            'created_at': datetime.now().isoformat()
         }
+        
+        # Add video data if available
+        if video_data:
+            fall_data['video'] = {
+                'cloudinary_url': video_data.get('url'),
+                'cloudinary_public_id': video_data.get('public_id'),
+                'duration_seconds': video_data.get('duration'),
+                'file_size_bytes': video_data.get('size_bytes'),
+                'format': video_data.get('format'),
+                'uploaded_at': video_data.get('created_at'),
+                'local_filename': video_data.get('local_filename', 'unknown')
+            }
+            print(f"💾 Saving fall data with video URL: {video_data.get('url')}")
+        else:
+            fall_data['video'] = {
+                'status': 'not_available',
+                'reason': 'cloud_upload_failed_or_disabled'
+            }
+        
         new_fall_ref = ref.push(fall_data)
         print(f"✅ Fall data saved to Firebase with ID: {new_fall_ref.key}")
-        return True
+        return new_fall_ref.key
     except Exception as e:
         print(f"❌ Failed to save to Firebase: {e}")
-        return False
+        return None
 
 # Alarm function with multiple audio engine support
 def play_fall_alarm():
@@ -151,7 +261,7 @@ def play_fall_alarm():
 class FallVideoRecorder:
     """Records video clips when falls are detected with 5s before and 5s after"""
     
-    def __init__(self, fps=15, buffer_seconds=5):
+    def __init__(self, fps=15, buffer_seconds=5, cloudinary_enabled=False):
         self.fps = fps
         self.buffer_seconds = buffer_seconds
         self.buffer_size = fps * buffer_seconds  # Total frames in buffer
@@ -159,6 +269,7 @@ class FallVideoRecorder:
         self.is_recording = False
         self.recording_thread = None
         self.fall_timestamp = None
+        self.cloudinary_enabled = cloudinary_enabled
         
         # Create videos directory if it doesn't exist
         self.video_dir = "fall_videos"
@@ -174,13 +285,14 @@ class FallVideoRecorder:
             'timestamp': time.time()
         })
     
-    def start_fall_recording(self, fall_time):
+    def start_fall_recording(self, fall_time, firebase_ready=False):
         """Start recording fall video (5s before + 5s after)"""
         if self.is_recording:
             return  # Already recording
         
         self.fall_timestamp = fall_time
         self.is_recording = True
+        self.firebase_ready = firebase_ready
         
         # Start recording thread
         self.recording_thread = threading.Thread(
@@ -192,6 +304,9 @@ class FallVideoRecorder:
     
     def _record_fall_video(self):
         """Record the fall video with buffer frames + future frames"""
+        video_data = None
+        video_filename = None
+        
         try:
             # Create filename with timestamp
             timestamp_str = datetime.fromtimestamp(self.fall_timestamp).strftime("%Y%m%d_%H%M%S")
@@ -233,8 +348,19 @@ class FallVideoRecorder:
                 total_frames = len(pre_fall_frames) + frames_recorded
                 duration = total_frames / self.fps
                 
-                print(f"✅ Fall video saved: {video_filename}")
+                print(f"✅ Fall video saved locally: {video_filename}")
                 print(f"📊 Video details: {duration:.1f}s, {total_frames} frames")
+                
+                # Upload to Cloudinary if enabled
+                if self.cloudinary_enabled:
+                    video_data = upload_video_to_cloudinary(video_filename, self.fall_timestamp)
+                    if video_data:
+                        video_data['local_filename'] = os.path.basename(video_filename)
+                
+                # Save to Firebase with video data
+                if self.firebase_ready:
+                    timestamp = datetime.fromtimestamp(self.fall_timestamp).strftime("%Y-%m-%d %H:%M:%S")
+                    save_fall_to_firebase(timestamp, video_data=video_data)
                 
             else:
                 print("❌ No frames in buffer for video recording")
@@ -243,6 +369,8 @@ class FallVideoRecorder:
             print(f"❌ Video recording failed: {e}")
         finally:
             self.is_recording = False
+            
+        return video_data
 
 # Try to load YOLO model
 yolo_model = load_yolo_model()
@@ -312,6 +440,11 @@ firebase_ready = initialize_firebase()
 if not firebase_ready:
     print("⚠️  Continuing without Firebase (falls will only be logged locally)")
 
+print("☁️  Initializing Cloudinary connection...")
+cloudinary_ready = initialize_cloudinary()
+if not cloudinary_ready:
+    print("⚠️  Continuing without Cloudinary (videos will only be saved locally)")
+
 video_source = 0
 
 # Open camera with Raspberry Pi optimized settings
@@ -330,8 +463,9 @@ print("📹 Starting fall detection...")
 print("Press 'q' to quit")
 
 # Initialize video recorder
-video_recorder = FallVideoRecorder(fps=15, buffer_seconds=5)
-print("🎬 Video recorder initialized - fall clips will be saved locally")
+video_recorder = FallVideoRecorder(fps=15, buffer_seconds=5, cloudinary_enabled=cloudinary_ready)
+storage_info = "Cloud storage: ✅" if cloudinary_ready else "Cloud storage: ❌ (local only)"
+print(f"🎬 Video recorder initialized - {storage_info}")
 
 prev_time = time.time()
 fps = 5        # Reduced target FPS for Raspberry Pi (was 10)
@@ -436,12 +570,8 @@ while True:
             fall_message = f"Fall detected at {timestamp}"
             fall_timestamps.append(fall_message)
             
-            # Save to Firebase if available
-            if firebase_ready:
-                save_fall_to_firebase(timestamp)
-            
-            # Start video recording for this fall
-            video_recorder.start_fall_recording(current_time)
+            # Start video recording for this fall (includes Firebase saving)
+            video_recorder.start_fall_recording(current_time, firebase_ready=firebase_ready)
             
             # Play alarm
             threading.Thread(target=play_fall_alarm, daemon=True).start()
@@ -469,10 +599,13 @@ while True:
     yolo_status = "YOLO: ✅" if yolo_model else "YOLO: ❌"
     cv2.putText(frame, yolo_status, (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0) if yolo_model else (255, 0, 0), 2)
     
+    cloudinary_status = "Cloud: ✅" if cloudinary_ready else "Cloud: ❌"
+    cv2.putText(frame, cloudinary_status, (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0) if cloudinary_ready else (0, 0, 255), 2)
+    
     # Video recording status
     video_status = "🎬 Recording" if video_recorder.is_recording else "📹 Ready"
     video_color = (0, 0, 255) if video_recorder.is_recording else (0, 255, 255)
-    cv2.putText(frame, video_status, (10, 100), cv2.FONT_HERSHEY_SIMPLEX, 0.5, video_color, 2)
+    cv2.putText(frame, video_status, (10, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.5, video_color, 2)
 
     cv2.imshow("Raspberry Pi Fall Detector", frame)
     
@@ -500,6 +633,10 @@ if fall_timestamps:
     
     if firebase_ready:
         print("💾 All falls have been saved to Firebase Realtime Database")
+        if cloudinary_ready:
+            print("☁️  All fall videos have been uploaded to Cloudinary")
+        else:
+            print("⚠️  Videos saved locally only (Cloudinary not available)")
     else:
         print("⚠️  Falls were logged locally only (Firebase not available)")
     
@@ -507,8 +644,15 @@ if fall_timestamps:
         print("\n📹 Fall Videos:")
         for video_file in video_files:
             print(f"   📁 fall_videos/{video_file}")
+            if cloudinary_ready:
+                print(f"   ☁️  Also available in Cloudinary cloud storage")
     
 else:
     print("✅ No falls were detected during the session.")
+
+print(f"\n🔧 System Status Summary:")
+print(f"   Firebase: {'✅ Connected' if firebase_ready else '❌ Disabled'}")
+print(f"   Cloudinary: {'✅ Connected' if cloudinary_ready else '❌ Disabled'}")
+print(f"   YOLO Detection: {'✅ Enabled' if yolo_model else '❌ Pose-only mode'}")
 
 print("\n👋 Thank you for using Raspberry Pi Fall Detection System!")

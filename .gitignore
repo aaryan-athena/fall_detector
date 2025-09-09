@@ -48,6 +48,7 @@ build/
 
 # Project-specific files
 firebase-service-account-key.json
+cloudinary_config.json
 *.mp4
 fall_videos/
 test_fall_videos/
